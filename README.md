@@ -81,9 +81,9 @@ generate_env_file: $(TEMPLATE_FILE)
 		--env_output_file $(ENV_FILE)
 	echo ""
 
-# Builds the client keystore (clientKey: client cert + chain + encrypted key) and a truststore with every
-# CA certificate in ssl_cafile. MSK brokers are signed by Amazon Trust Services, so ssl_cafile must hold the
-# Amazon root CAs (not only the Private CA that issued the client certificate).
+# Builds the client keystore (clientKey: client cert + chain + encrypted key) and a truststore with the one
+# CA certificate in ssl_cafile. MSK brokers are signed by Amazon Trust Services, so ssl_cafile must be the
+# Amazon root CA (not the Private CA that issued the client certificate).
 generate_p12:
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "🔐 Generating P12 Keystore and Truststore"
@@ -107,14 +107,11 @@ generate_p12:
 		-name "kafka-client" -passin "file:$$temp_dir/password" \
 		-passout "file:$$temp_dir/store-password"
 
-	# keytool imports only the first certificate of a file, so split the bundle and import each one.
 	rm -f "$(CERT_DIR)/client-truststore.p12"
 	keytool -importcert -noprompt -alias "msk-ca" -file "$$temp_dir/ca.pem" \
 		-keystore "$(CERT_DIR)/client-truststore.p12" -storetype PKCS12 \
 		-storepass:file "$$temp_dir/password"
 	echo "  ✓ P12 keystore and truststore created in $(CERT_DIR)"
-
-	echo "  ✓ P12 keystore and truststore ($$(ls "$$temp_dir"/ca-*.pem | wc -l) CA) created in $(CERT_DIR)"
 	echo ""
 
 encrypt_secrets: $(SECRETS_FILE)
@@ -140,5 +137,3 @@ cleanup:
 clean:
 	@echo "🧹 Cleaning up all generated files..."
 	rm -f $(ENV_FILE) $(SECURE_ENV_FILE)
-	rm -rf "$(CERT_DIR)"
-	echo "☑️ Cleanup complete"
