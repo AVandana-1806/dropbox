@@ -13,6 +13,8 @@ ENCRYPTION_MODE = CBC
 ENV ?= dev
 DEPLOYMENT_UNIT ?= my-app
 UPPER_ENV := $(shell echo $(ENV) | tr '[:lower:]' '[:upper:]')
+# One secret per env holds the secure properties and, for mTLS apps, clientKey / ssl_cafile / ssl_password.
+SECRET_NAME = cdi-mulesoft--secure-properties--codebuild-secrets--$(ENV)
 CERT_DIR = $(CODEBUILD_SRC_DIR_SourceArtifact)/$(DEPLOYMENT_UNIT)/certs
 
 # Validate required variables, unless only clean and/or generate_p12 are requested (they don't use them)
@@ -28,15 +30,6 @@ ifneq (,$(filter-out clean generate_p12,$(or $(MAKECMDGOALS),all)))
 
   ifndef DEPLOYMENT_PATH
     $(error ❌ ERROR: DEPLOYMENT_PATH is required. Please provide the output folder using DEPLOYMENT_PATH=path)
-  endif
-
-endif
-
-# generate_p12 runs only when requested directly (not part of all); only then is the mTLS variable required.
-ifneq (,$(filter generate_p12,$(MAKECMDGOALS)))
-
-  ifndef MTLS_SECRET_NAME
-    $(error ❌ ERROR: MTLS_SECRET_NAME is required for mTLS. Please provide the client certificate secret using MTLS_SECRET_NAME=secret_name)
   endif
 
 endif
@@ -75,7 +68,7 @@ generate_env_file: $(TEMPLATE_FILE)
 	python secure_properties_generator.py \
 		--deployment_unit $(DEPLOYMENT_UNIT) \
 		--template_file $(SECURE_TEMPLATE) \
-		--secret_name cdi-mulesoft--secure-properties--codebuild-secrets--$(ENV) \
+		--secret_name $(SECRET_NAME) \
 		--output_file $(DEPLOYMENT_PATH)/secrets.properties --env_template_file $(TEMPLATE_FILE) \
 		--parameter_name /cdi-mulesoft/non-secure-properties/codebuild-parameters/$(ENV) \
 		--env_output_file $(ENV_FILE)
@@ -92,7 +85,7 @@ generate_p12:
 	trap 'rm -rf -- "$$temp_dir"' EXIT
 	umask 077
 
-	aws secretsmanager get-secret-value --secret-id "$(MTLS_SECRET_NAME)" \
+	aws secretsmanager get-secret-value --secret-id "$(SECRET_NAME)" \
 		--query SecretString --output text > "$$temp_dir/secret.json"
 	# -e fails on a missing key instead of writing "null" to the file.
 	jq -er '.clientKey' "$$temp_dir/secret.json" > "$$temp_dir/keystore.pem"
@@ -137,3 +130,5 @@ cleanup:
 clean:
 	@echo "🧹 Cleaning up all generated files..."
 	rm -f $(ENV_FILE) $(SECURE_ENV_FILE)
+	rm -rf "$(CERT_DIR)"
+	echo "☑️ Cleanup complete"
