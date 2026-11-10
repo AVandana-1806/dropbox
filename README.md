@@ -1,9 +1,12 @@
-SHELL := /bin/bash
-.SHELLFLAGS := -euo pipefail -c
+# ===============================
+# Configuration
+# ===============================
+
+.SHELL := /bin/bash
 .DELETE_ON_ERROR:
 .ONESHELL:
 
-.PHONY: all banner generate_env_file generate_p12 encrypt_secrets cleanup clean
+.PHONY: all clean
 # Encryption tool settings
 SECURE_JAR = $(CODEBUILD_SRC_DIR_SourceArtifact)/secure-properties-tool.jar
 ENCRYPTION_ALGORITHM = AES
@@ -13,11 +16,12 @@ ENCRYPTION_MODE = CBC
 ENV ?= dev
 DEPLOYMENT_UNIT ?= my-app
 UPPER_ENV := $(shell echo $(ENV) | tr '[:lower:]' '[:upper:]')
-# One secret per env holds the secure properties and, for mTLS apps, clientKey / ssl_cafile / ssl_password.
 SECRET_NAME = cdi-mulesoft--secure-properties--codebuild-secrets--$(ENV)
+# Set KAFKA_MTLS_ENABLED=true (e.g. on the CodeBuild project) for apps that connect to MSK over mTLS.
+KAFKA_MTLS_ENABLED ?= false
 CERT_DIR = $(CODEBUILD_SRC_DIR_SourceArtifact)/$(DEPLOYMENT_UNIT)/certs
 
-# Validate required variables, unless only clean and/or generate_p12 are requested (they don't use them)
+# Validate required variables (not needed for clean or a standalone generate_p12)
 ifneq (,$(filter-out clean generate_p12,$(or $(MAKECMDGOALS),all)))
 
   ifndef ENCRYPT_KEY
@@ -26,10 +30,6 @@ ifneq (,$(filter-out clean generate_p12,$(or $(MAKECMDGOALS),all)))
 
   ifndef SECRETS_FILE
     $(error ❌ ERROR: SECRETS_FILE is required. Please provide path to secrets file using SECRETS_FILE=path/to/secrets)
-  endif
-
-  ifndef DEPLOYMENT_PATH
-    $(error ❌ ERROR: DEPLOYMENT_PATH is required. Please provide the output folder using DEPLOYMENT_PATH=path)
   endif
 
 endif
@@ -45,7 +45,7 @@ SECURE_ENV_FILE = $(DEPLOYMENT_PATH)/$(UPPER_ENV)-secure.properties
 # Main Targets
 # ===============================
 
-all: banner generate_env_file encrypt_secrets cleanup
+all: banner generate_env_file $(if $(filter true,$(KAFKA_MTLS_ENABLED)),generate_p12) encrypt_secrets cleanup
 	@echo ""
 	@echo "════════════════════════════════════════════════════════════"
 	@echo "✅ Build Complete - All property files generated"
@@ -64,30 +64,29 @@ generate_env_file: $(TEMPLATE_FILE)
 	@echo "📝 Step 1: Generating Properties from AWS"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
-	mkdir -p $(DEPLOYMENT_PATH)
-	python secure_properties_generator.py \
+	@mkdir -p $(DEPLOYMENT_PATH)
+	@python secure_properties_generator.py \
 		--deployment_unit $(DEPLOYMENT_UNIT) \
 		--template_file $(SECURE_TEMPLATE) \
 		--secret_name $(SECRET_NAME) \
 		--output_file $(DEPLOYMENT_PATH)/secrets.properties --env_template_file $(TEMPLATE_FILE) \
 		--parameter_name /cdi-mulesoft/non-secure-properties/codebuild-parameters/$(ENV) \
 		--env_output_file $(ENV_FILE)
-	echo ""
+	@echo ""
 
-# Builds the client keystore (clientKey: client cert + chain + encrypted key) and a truststore with the one
-# CA certificate in ssl_cafile. MSK brokers are signed by Amazon Trust Services, so ssl_cafile must be the
-# Amazon root CA (not the Private CA that issued the client certificate).
+# Client keystore (clientKey: client cert + chain + encrypted key) and truststore (ssl_cafile: Amazon root CA)
+# from the same secret as the secure properties.
 generate_p12:
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "🔐 Generating P12 Keystore and Truststore"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+	set -eu
 	temp_dir=$$(mktemp -d)
 	trap 'rm -rf -- "$$temp_dir"' EXIT
 	umask 077
 
 	aws secretsmanager get-secret-value --secret-id "$(SECRET_NAME)" \
 		--query SecretString --output text > "$$temp_dir/secret.json"
-	# -e fails on a missing key instead of writing "null" to the file.
 	jq -er '.clientKey' "$$temp_dir/secret.json" > "$$temp_dir/keystore.pem"
 	jq -er '.ssl_cafile' "$$temp_dir/secret.json" > "$$temp_dir/ca.pem"
 	jq -er '.ssl_password' "$$temp_dir/secret.json" > "$$temp_dir/password"
@@ -112,23 +111,23 @@ encrypt_secrets: $(SECRETS_FILE)
 	@echo "🔒 Step 2: Encrypting Secure Properties"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
-	mkdir -p $(DEPLOYMENT_PATH)
+	@mkdir -p $(DEPLOYMENT_PATH)
+	set +x; \
 	java -cp $(SECURE_JAR) \
 		com.mulesoft.tools.SecurePropertiesTool file encrypt \
 		$(ENCRYPTION_ALGORITHM) $(ENCRYPTION_MODE) \
 		"$(ENCRYPT_KEY)" $(SECRETS_FILE) $(SECURE_ENV_FILE)
-	echo "  ✓ Encrypted: $(SECURE_ENV_FILE)"
-	echo ""
+	@echo "  ✓ Encrypted: $(SECURE_ENV_FILE)"
+	@echo ""
 
 cleanup:
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 	@echo "🧹 Step 3: Cleanup"
 	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	rm -f $(ENV_VALUES_FILE) $(SECRETS_FILE)
-	echo "   ✓ Temporary files removed"
+	@rm -f $(ENV_VALUES_FILE) $(SECRETS_FILE)
+	@echo "   ✓ Temporary files removed"
 
 clean:
 	@echo "🧹 Cleaning up all generated files..."
-	rm -f $(ENV_FILE) $(SECURE_ENV_FILE)
-	rm -rf "$(CERT_DIR)"
-	echo "☑️ Cleanup complete"
+	@rm -f $(ENV_FILE) $(SECURE_ENV_FILE)
+	@echo "☑️ Cleanup complete"
