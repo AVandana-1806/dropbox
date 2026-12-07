@@ -1,13 +1,6 @@
-def search(self, amql):
-    """Run an AMQL query and return all rows across pages."""
-    rows, offset = [], 0
-    while True:
-        page = self._call(
-            "POST",
-            "/observability/api/v1/metrics:search",
-            {"query": f"{amql} LIMIT {self.PAGE_SIZE} OFFSET {offset}"},
-        )["data"]
-        rows.extend(page)
-        if len(page) < self.PAGE_SIZE:
-            return rows
-        offset += self.PAGE_SIZE
+"latency": Query(
+    "mulesoft.app",
+    'avg(response_time) AS "avg_ms", percentile(response_time, 0.95) AS "p95_ms"',
+    (APP_ATTR,),
+),
+"overall": Query("mulesoft.app", 'avg(response_time) AS "avg_ms", percentile(response_time, 0.95) AS "p95_ms"'),
