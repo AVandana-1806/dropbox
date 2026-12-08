@@ -1,6 +1,12 @@
-{"query":"SELECT timestamp, AVG(\"process_cpu_time\") AS processCpuTime, \"worker.id\" FROM \"mulesoft.app.memory\" WHERE \"sub_org.id\" = 'XXXXXf' AND \"env.id\" = 'xxxxx' AND \"entity.id\" = 'XXXX' AND timestamp BETWEEN 1796700540000 AND 1796704140000 GROUP BY \"worker.id\" ORDER BY timestamp ASC TIMESERIES PT1M LIMIT 60"}
-
-{"query":"SELECT timestamp, COUNT(requests) AS requestVolume FROM \"mulesoft.entity\" WHERE \"sub_org.id\" = 'XXX' AND \"env.id\" = 'xxxx' AND \"entity.id\" = 'XXXX' AND timestamp BETWEEN 1796700540000 AND 1796704140000 ORDER BY timestamp ASC TIMESERIES PT1M LIMIT 60"}
-
-{"query":"SELECT timestamp, COUNT(requests) AS requestVolume FROM \"mulesoft.app.outbound\" WHERE \"sub_org.id\" = 'xxxx' AND \"env.id\" = 'xxxx' AND \"entity.id\" = 'xxxx' AND timestamp BETWEEN 1796700540000 AND 1796704140000 ORDER BY timestamp ASC TIMESERIES PT1M LIMIT 60"}
-
+METRIC = "mulesoft.entity"
+APP_ATTR = "entity.id"
+STATUS_ATTR = "http.status_code_group"
+LATENCY = 'AVG(response_time) AS "avg_ms", PERCENTILE(response_time, 0.95) AS "p95_ms"'
+QUERIES = {
+    "traffic": Query(METRIC, 'COUNT(requests) AS "requests", LATEST("entity.name") AS "name"', (APP_ATTR, STATUS_ATTR)),
+    "latency": Query(METRIC, LATENCY, (APP_ATTR,)),
+    "overall": Query(METRIC, LATENCY),
+    "hourly": Query(METRIC, 'COUNT(requests) AS "requests"', (STATUS_ATTR,), hourly=True),
+    "outbound": Query("mulesoft.app.outbound", 'COUNT(requests) AS "outbound"', (APP_ATTR,)),
+    "cpu": Query("mulesoft.app.jvm.cpu", 'AVG(utilization) AS "cpu_avg", MAX(utilization) AS "cpu_max"', (APP_ATTR,)),
+}
