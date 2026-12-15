@@ -1,287 +1,318 @@
-<!DOCTYPE html>
-<html lang="en">
+"""Pipeline Alert Notification
+==============================
 
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Log Pipeline Alert</title>
-    <style>
-        body {{
-            font-family: -apple-system, "Segoe UI", Arial, sans-serif;
-            line-height: 1.5;
-            margin: 0;
-            padding: 24px 12px;
-            background-color: #eef1f5;
-            color: #1f2933;
-        }}
+Formats CloudWatch alarm notifications for the CloudWatch-to-Splunk log
+pipeline into an HTML email and sends it via SES. Subscribed to the alarm
+SNS topic; only ALARM transitions are sent, recoveries are ignored.
 
-        .container {{
-            max-width: 720px;
-            margin: 0 auto;
-            background: #ffffff;
-            border: 1px solid #dfe3e8;
-            border-radius: 6px;
-            overflow: hidden;
-        }}
+Environment variables:
+    FROM_EMAIL             SES-verified sender (required)
+    TO_EMAILS              comma-separated recipients (required)
+    ENVIRONMENT            label shown in the header, e.g. dev01 (required)
+    DELIVERY_STREAM_NAME   Firehose stream to report on (required)
+    TRANSFORM_FUNCTION     transform Lambda name (required)
+    BACKUP_BUCKET          S3 bucket holding the failure prefixes (required)
+    TEMPLATE_PATH          default: alert_email.html
+"""
 
-        .masthead {{
-            border-left: 5px solid #8694a3;
-            padding: 20px 28px 18px 24px;
-            border-bottom: 1px solid #e6e9ee;
-        }}
+import json
+import logging
+import os
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
-        h1 {{
-            font-size: 15px;
-            font-weight: 600;
-            letter-spacing: 0.08em;
-            text-transform: uppercase;
-            color: #8694a3;
-            margin: 0 0 8px 0;
-        }}
+import boto3
+from botocore.exceptions import ClientError
 
-        /* Severity comes from the SNS topic the alarm published to. */
-        .masthead.failure {{
-            border-left-color: #c0392b;
-        }}
+logger = logging.getLogger(__name__)
 
-        .masthead.failure h1 {{
-            color: #c0392b;
-        }}
 
-        .masthead.warning {{
-            border-left-color: #c2700e;
-        }}
+def _configure_logging() -> None:
+    logger.setLevel(logging.INFO)
+    for name in ("boto3", "botocore", "urllib3"):
+        logging.getLogger(name).setLevel(logging.WARNING)
 
-        .masthead.warning h1 {{
-            color: #c2700e;
-        }}
 
-        .alarm-name {{
-            font-size: 20px;
-            font-weight: 600;
-            color: #1f2933;
-            word-break: break-all;
-        }}
+_configure_logging()
 
-        .meta {{
-            font-size: 13px;
-            color: #6b7684;
-            margin: 8px 0 0 0;
-        }}
+ROW = (
+    "<tr>"
+    "<td>{stage}</td>"
+    "<td>{signal}</td>"
+    "<td{highlight}>{value}</td>"
+    "</tr>"
+)
+ALERT_CELL = ' class="alert"'
 
-        .meta strong {{
-            color: #3e4c59;
-            font-weight: 600;
-        }}
 
-        .body {{
-            padding: 8px 28px 28px 28px;
-        }}
+@dataclass
+class Config:
+    """Runtime configuration read from environment variables."""
 
-        h2 {{
-            font-size: 11px;
-            font-weight: 700;
-            letter-spacing: 0.1em;
-            text-transform: uppercase;
-            color: #8694a3;
-            margin: 28px 0 0 0;
-        }}
+    from_email: str
+    to_emails: list[str]
+    environment: str
+    delivery_stream: str
+    transform_function: str
+    backup_bucket: str
+    template_path: Path
+    region: str = field(default_factory=lambda: os.environ["AWS_REGION"])
 
-        table {{
-            width: 100%;
-            border-collapse: collapse;
-            margin-top: 1rem;
-            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05);
-            border-radius: 8px;
-            overflow: hidden;
-        }}
+    @classmethod
+    def from_env(cls) -> "Config":
+        """Build config from the Lambda environment."""
+        return cls(
+            from_email=os.environ["FROM_EMAIL"],
+            to_emails=[
+                address.strip()
+                for address in os.environ["TO_EMAILS"].split(",")
+                if address.strip()
+            ],
+            environment=os.environ["ENVIRONMENT"],
+            delivery_stream=os.environ["DELIVERY_STREAM_NAME"],
+            transform_function=os.environ["TRANSFORM_FUNCTION"],
+            backup_bucket=os.environ["BACKUP_BUCKET"],
+            template_path=Path(os.environ.get("TEMPLATE_PATH", "alert_email.html")),
+        )
 
-        thead {{
-            background-color: #1a72e8
-        }}
 
-        th {{
-            padding: 14px 16px;
-            text-align: left;
-            font-weight: 700;
-            color: #ffffff;
-            font-size: 13px;
-            text-transform: uppercase;
-            letter-spacing: 0.5px;
-        }}
+class AlarmContext:
+    """Collect the signals that explain the alarm that fired."""
 
-        td {{
-            padding: 14px 16px;
-            border-bottom: 1px solid #e9ecef;
-            font-size: 14px;
-        }}
+    # Signals worth showing beside an alarm, keyed by the alarming namespace.
+    # Each entry is (stage, label, namespace, metric, statistic). The metric
+    # that actually fired is always the first row, so the number in the email
+    # is the number that crossed the threshold.
+    RELATED = {
+        "AWS/Lambda": (
+            ("Transform Lambda", "Invocations", "AWS/Lambda", "Invocations", "Sum"),
+            ("Transform Lambda", "Function errors", "AWS/Lambda", "Errors", "Sum"),
+            ("Transform Lambda", "Throttles", "AWS/Lambda", "Throttles", "Sum"),
+            ("Transform Lambda", "Records re-ingested",
+             "LogPipeline", "Reingested", "Sum"),
+        ),
+        "LogPipeline": (
+            ("Transform Lambda", "Records failed transform",
+             "LogPipeline", "ProcessingFailed", "Sum"),
+            ("Transform Lambda", "Records re-ingested",
+             "LogPipeline", "Reingested", "Sum"),
+            ("Firehose", "Records received",
+             "AWS/Firehose", "IncomingRecords", "Sum"),
+        ),
+        "AWS/Firehose": (
+            ("Firehose", "Records received",
+             "AWS/Firehose", "IncomingRecords", "Sum"),
+            ("Firehose to Splunk", "Delivery success",
+             "AWS/Firehose", "DeliveryToSplunk.Success", "Average"),
+            ("Firehose to Splunk", "Data freshness",
+             "AWS/Firehose", "DeliveryToSplunk.DataFreshness", "Maximum"),
+        ),
+    }
 
-        tbody tr {{
-            background: #ffffff;
-        }}
+    def __init__(self, config: Config, cloudwatch_client) -> None:
+        self._config = config
+        self._cloudwatch = cloudwatch_client
 
-        tbody tr:nth-child(even) {{
-            background: #f8f9fa;
-        }}
+    def rows(self, trigger: dict) -> str:
+        """Render context rows for the alarmed metric, over its own window."""
+        namespace = trigger.get("Namespace", "")
+        metric = trigger.get("MetricName", "")
+        if not namespace or not metric:
+            return ""
 
-        td.alert {{
-            color: #c0392b;
-            font-weight: 700;
-        }}
+        minutes = self._minutes(trigger)
+        window = f"{minutes} min" if minutes < 60 else f"{minutes // 60}h"
+        specs = [("Alarmed metric", metric, namespace, metric, self._stat(trigger))]
+        specs += [
+            spec for spec in self.RELATED.get(namespace, ()) if spec[3] != metric
+        ]
 
-        ul {{
-            list-style-type: none;
-            padding: 0;
-            margin: 10px 0 0 0;
-        }}
+        values = self._fetch(specs, minutes)
+        return "\n".join(
+            ROW.format(
+                stage=stage,
+                signal=f"{label} ({window})",
+                value=self._format(name, values.get(f"q{index}", 0.0)),
+                # The alarmed metric is the one that crossed; flag it so the
+                # reader sees which number this email is actually about.
+                highlight=ALERT_CELL if index == 0 else "",
+            )
+            for index, (stage, label, _, name, _) in enumerate(specs)
+        )
 
-        li {{
-            background: #fdf3f2;
-            border-left: 4px solid #c0392b;
-            padding: 12px 16px;
-            font-size: 13px;
-            color: #3e4c59;
-            border-radius: 0 3px 3px 0;
-        }}
+    def _fetch(self, specs: list[tuple], minutes: int) -> dict:
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(minutes=minutes)
+        period = max(60, minutes * 60)
+        queries = [
+            self._query(f"q{index}", namespace, metric, stat, period)
+            for index, (_, _, namespace, metric, stat) in enumerate(specs)
+        ]
+        response = self._cloudwatch.get_metric_data(
+            MetricDataQueries=queries, StartTime=start, EndTime=end
+        )
+        return {
+            item["Id"]: (sum(item["Values"]) if item["Values"] else 0.0)
+            for item in response["MetricDataResults"]
+        }
 
-        li.success {{
-            background: #f1f8f3;
-            border-left-color: #2f855a;
-        }}
+    def _query(self, query_id: str, namespace: str, metric: str,
+               stat: str, period: int) -> dict:
+        metric_spec: dict = {"Namespace": namespace, "MetricName": metric}
+        dimension = self._dimension(namespace)
+        if dimension:
+            metric_spec["Dimensions"] = [
+                {"Name": dimension[0], "Value": dimension[1]}
+            ]
+        return {
+            "Id": query_id,
+            "MetricStat": {"Metric": metric_spec, "Period": period, "Stat": stat},
+        }
 
-        li.failure {{
-            background: #fdf3f2;
-            border-left-color: #c0392b;
-        }}
+    def _dimension(self, namespace: str) -> tuple[str, str] | None:
+        if namespace == "AWS/Lambda":
+            return ("FunctionName", self._config.transform_function)
+        if namespace == "AWS/Firehose":
+            return ("DeliveryStreamName", self._config.delivery_stream)
+        return None
 
-        li.warning {{
-            background: #fdf6ed;
-            border-left-color: #c2700e;
-        }}
+    @staticmethod
+    def _minutes(trigger: dict) -> int:
+        period = int(trigger.get("Period") or 300)
+        periods = int(trigger.get("EvaluationPeriods") or 1)
+        return max(1, period * periods // 60)
 
-        li.rollback {{
-            background: #fdf6ed;
-            border-left-color: #c2700e;
-        }}
+    @staticmethod
+    def _stat(trigger: dict) -> str:
+        return (trigger.get("ExtendedStatistic")
+                or str(trigger.get("Statistic", "Sum")).title())
 
-        li.skipped {{
-            background: #f5f7fa;
-            border-left-color: #8694a3;
-        }}
+    @staticmethod
+    def _format(metric: str, value: float) -> str:
+        if metric.endswith(".Success"):
+            return f"{value * 100:.2f}%"
+        if "DataFreshness" in metric or metric == "Duration":
+            return f"{value:,.0f}s"
+        return f"{value:,.0f}"
 
-        li strong {{
-            color: #1f2933;
-        }}
 
-        .actions {{
-            margin-top: 28px;
-        }}
+class AlertEmail:
+    """Render and send the alarm email."""
 
-        .actions a {{
-            display: inline-block;
-            text-decoration: none;
-            font-size: 13px;
-            font-weight: 600;
-            padding: 9px 18px;
-            border-radius: 4px;
-            margin-right: 8px;
-        }}
+    def __init__(self, config: Config, ses_client) -> None:
+        self._config = config
+        self._ses = ses_client
+        self._template = config.template_path.read_text(encoding="utf-8")
 
-        .actions a.primary {{
-            background: #1f3a5f;
-            color: #ffffff;
-        }}
+    def send(self, alarm: dict, state_rows: str, topic_arn: str = "") -> str:
+        """Send the formatted alert; return the SES message id."""
+        name = alarm["AlarmName"]
+        trigger = alarm.get("Trigger", {})
+        severity = self._severity(topic_arn)
+        body = self._template.format(
+            severity=severity,
+            severity_label=severity.title(),
+            alarm_name=name,
+            environment=self._config.environment,
+            region=self._config.region,
+            timestamp=alarm.get("StateChangeTime", ""),
+            summary=alarm.get("AlarmDescription") or "No description configured.",
+            metric_name=trigger.get("MetricName", "n/a"),
+            namespace=trigger.get("Namespace", "n/a"),
+            condition=self._condition(trigger),
+            reason=alarm.get("NewStateReason", ""),
+            state_rows=state_rows,
+            alarm_url=self._alarm_url(name),
+            logs_url=self._logs_url(),
+        )
+        response = self._ses.send_email(
+            Source=self._config.from_email,
+            Destination={"ToAddresses": self._config.to_emails},
+            Message={
+                "Subject": {"Data": f"[{self._config.environment}] Pipeline alert: {name}"},
+                "Body": {"Html": {"Data": body}},
+            },
+        )
+        return response["MessageId"]
 
-        .actions a.secondary {{
-            color: #1f3a5f;
-            border: 1px solid #c6cdd6;
-        }}
+    @staticmethod
+    def _severity(topic_arn: str) -> str:
+        """Severity is the topic the alarm published to, not the alarm name."""
+        return "warning" if topic_arn.endswith("-warnings") else "failure"
 
-        .footer {{
-            padding: 14px 28px;
-            background: #f5f7fa;
-            border-top: 1px solid #e6e9ee;
-            text-align: center;
-            font-size: 11px;
-            color: #8694a3;
-        }}
+    COMPARISONS = {
+        "GreaterThanThreshold": "more than",
+        "GreaterThanOrEqualToThreshold": "at least",
+        "LessThanThreshold": "fewer than",
+        "LessThanOrEqualToThreshold": "at most",
+    }
 
-        .footer p {{
-            margin: 0;
-        }}
-    </style>
-</head>
+    @classmethod
+    def _condition(cls, trigger: dict) -> str:
+        if not trigger:
+            return "n/a"
+        minutes = (int(trigger.get("Period") or 300)
+                   * int(trigger.get("EvaluationPeriods") or 1) // 60)
+        window = f"{minutes} minutes" if minutes < 60 else f"{minutes // 60} hour(s)"
+        comparison = cls.COMPARISONS.get(
+            trigger.get("ComparisonOperator", ""),
+            trigger.get("ComparisonOperator", ""),
+        )
+        return (
+            f"{trigger.get('MetricName', 'metric')} was {comparison} "
+            f"{float(trigger.get('Threshold', 0)):g} over {window}"
+        )
 
-<body>
-    <div class="container">
+    def _alarm_url(self, name: str) -> str:
+        region = self._config.region
+        return (
+            f"https://{region}.console.aws.amazon.com/cloudwatch/home"
+            f"?region={region}#alarmsV2:alarm/{name}"
+        )
 
-        <div class="masthead {severity}">
-            <h1>Log Pipeline {severity_label}</h1>
-            <div class="alarm-name">{alarm_name}</div>
-            <p class="meta">
-                <strong>{environment}</strong> &nbsp;&middot;&nbsp;
-                {region} &nbsp;&middot;&nbsp;
-                {timestamp}
-            </p>
-        </div>
+    def _logs_url(self) -> str:
+        region = self._config.region
+        group = f"/aws/lambda/{self._config.transform_function}".replace("/", "$252F")
+        return (
+            f"https://{region}.console.aws.amazon.com/cloudwatch/home"
+            f"?region={region}#logsV2:log-groups/log-group/{group}"
+        )
 
-        <div class="body">
 
-            <h2>Alarm Detail</h2>
-            <table>
-                <thead>
-                    <tr>
-                        <th>Field</th>
-                        <th>Value</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    <tr>
-                        <td>Metric</td>
-                        <td>{metric_name} ({namespace})</td>
-                    </tr>
-                    <tr>
-                        <td>Condition</td>
-                        <td>{condition}</td>
-                    </tr>
-                    <tr>
-                        <td>Reason</td>
-                        <td>{reason}</td>
-                    </tr>
-                </tbody>
-            </table>
+CONFIG = Config.from_env()
+SESSION = boto3.Session()
+CLOUDWATCH_CLIENT = SESSION.client("cloudwatch")
+SES_CLIENT = SESSION.client("ses")
 
-            <h2>Pipeline State</h2>
-            <table>
-                <thead>
-                    <tr>
-                        <th>Stage</th>
-                        <th>Signal</th>
-                        <th>Value</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {state_rows}
-                </tbody>
-            </table>
 
-            <h2>Status</h2>
-            <ul>
-                <li class="{severity}"><strong>{severity_label}.</strong> {summary}</li>
-            </ul>
+def handler(event: dict, context: object) -> dict:
+    """SNS entry point: send an email for each ALARM transition."""
+    sent = 0
+    for record in event.get("Records", []):
+        try:
+            alarm = json.loads(record["Sns"]["Message"])
+        except (KeyError, ValueError) as exc:
+            logger.error("unparseable SNS record: %s", exc)
+            continue
 
-            <div class="actions">
-                <a class="primary" href="{alarm_url}">View Alarm</a>
-                <a class="secondary" href="{logs_url}">Lambda Logs</a>
-            </div>
+        if alarm.get("NewStateValue") != "ALARM":
+            logger.info("ignoring %s transition for %s",
+                        alarm.get("NewStateValue"), alarm.get("AlarmName"))
+            continue
 
-        </div>
+        try:
+            state_rows = AlarmContext(CONFIG, CLOUDWATCH_CLIENT).rows(
+                alarm.get("Trigger", {})
+            )
+            message_id = AlertEmail(CONFIG, SES_CLIENT).send(
+                alarm, state_rows, record["Sns"].get("TopicArn", "")
+            )
+        except (ClientError, KeyError) as exc:
+            logger.exception("could not send alert for %s: %s",
+                             alarm.get("AlarmName"), exc)
+            continue
+        sent += 1
+        logger.info("alert sent for %s (%s)", alarm["AlarmName"], message_id)
 
-        <div class="footer">
-            <p>Report generated by <strong>CDI DevOps</strong></p>
-        </div>
-
-    </div>
-</body>
-
-</html>
+    return {"sent": sent}
