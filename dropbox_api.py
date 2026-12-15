@@ -11,7 +11,8 @@ Environment variables:
     ENVIRONMENT            label shown in the header, e.g. dev01 (required)
     DELIVERY_STREAM_NAME   Firehose stream to report on (required)
     TRANSFORM_FUNCTION     transform Lambda name (required)
-    BACKUP_BUCKET          S3 bucket holding the failure prefixes (required)
+    METRIC_NAMESPACE       the pipeline's EMF namespace
+                           (default: CloudWatchSplunkIngest)
     TEMPLATE_PATH          default: alert_email.html
 """
 
@@ -55,7 +56,7 @@ class Config:
     environment: str
     delivery_stream: str
     transform_function: str
-    backup_bucket: str
+    metric_namespace: str
     template_path: Path
     region: str = field(default_factory=lambda: os.environ["AWS_REGION"])
 
@@ -72,7 +73,9 @@ class Config:
             environment=os.environ["ENVIRONMENT"],
             delivery_stream=os.environ["DELIVERY_STREAM_NAME"],
             transform_function=os.environ["TRANSFORM_FUNCTION"],
-            backup_bucket=os.environ["BACKUP_BUCKET"],
+            metric_namespace=os.environ.get(
+                "METRIC_NAMESPACE", "CloudWatchSplunkIngest"
+            ),
             template_path=Path(os.environ.get("TEMPLATE_PATH", "alert_email.html")),
         )
 
@@ -80,42 +83,45 @@ class Config:
 class AlarmContext:
     """Collect the signals that explain the alarm that fired."""
 
-    # Signals worth showing beside an alarm, keyed by the alarming namespace.
-    # Each entry is (stage, label, namespace, metric, statistic). The metric
-    # that actually fired is always the first row, so the number in the email
-    # is the number that crossed the threshold.
-    RELATED = {
-        "AWS/Lambda": (
-            ("Transform Lambda", "Invocations", "AWS/Lambda", "Invocations", "Sum"),
-            ("Transform Lambda", "Function errors", "AWS/Lambda", "Errors", "Sum"),
-            ("Transform Lambda", "Throttles", "AWS/Lambda", "Throttles", "Sum"),
-            ("Transform Lambda", "Records re-ingested",
-             "LogPipeline", "Reingested", "Sum"),
-        ),
-        "LogPipeline": (
-            ("Transform Lambda", "Records failed transform",
-             "LogPipeline", "ProcessingFailed", "Sum"),
-            ("Transform Lambda", "Records re-ingested",
-             "LogPipeline", "Reingested", "Sum"),
-            ("Firehose", "Records received",
-             "AWS/Firehose", "IncomingRecords", "Sum"),
-        ),
-        "AWS/Firehose": (
-            ("Firehose", "Records received",
-             "AWS/Firehose", "IncomingRecords", "Sum"),
-            ("Firehose to Splunk", "Delivery success",
-             "AWS/Firehose", "DeliveryToSplunk.Success", "Average"),
-            ("Firehose to Splunk", "Data freshness",
-             "AWS/Firehose", "DeliveryToSplunk.DataFreshness", "Maximum"),
-        ),
-    }
-
     def __init__(self, config: Config, cloudwatch_client) -> None:
         self._config = config
         self._cloudwatch = cloudwatch_client
+        # Signals worth showing beside an alarm, keyed by the alarming
+        # namespace. Each entry is (stage, label, namespace, metric, statistic).
+        # The metric that fired is always the first row, added in rows().
+        custom = config.metric_namespace
+        self._related = {
+            "AWS/Lambda": (
+                ("Transform Lambda", "Invocations",
+                 "AWS/Lambda", "Invocations", "Sum"),
+                ("Transform Lambda", "Function errors",
+                 "AWS/Lambda", "Errors", "Sum"),
+                ("Transform Lambda", "Throttles",
+                 "AWS/Lambda", "Throttles", "Sum"),
+                ("Transform Lambda", "Records re-ingested",
+                 custom, "Reingested", "Sum"),
+            ),
+            custom: (
+                ("Transform Lambda", "Records failed transform",
+                 custom, "ProcessingFailed", "Sum"),
+                ("Transform Lambda", "Records re-ingested",
+                 custom, "Reingested", "Sum"),
+                ("Firehose", "Records received",
+                 "AWS/Firehose", "IncomingRecords", "Sum"),
+            ),
+            "AWS/Firehose": (
+                ("Firehose", "Records received",
+                 "AWS/Firehose", "IncomingRecords", "Sum"),
+                ("Firehose to Splunk", "Delivery success",
+                 "AWS/Firehose", "DeliveryToSplunk.Success", "Average"),
+                ("Firehose to Splunk", "Data freshness",
+                 "AWS/Firehose", "DeliveryToSplunk.DataFreshness", "Maximum"),
+            ),
+        }
 
-    def rows(self, trigger: dict) -> str:
+    def rows(self, alarm: dict) -> str:
         """Render context rows for the alarmed metric, over its own window."""
+        trigger = alarm.get("Trigger", {})
         namespace = trigger.get("Namespace", "")
         metric = trigger.get("MetricName", "")
         if not namespace or not metric:
@@ -125,10 +131,10 @@ class AlarmContext:
         window = f"{minutes} min" if minutes < 60 else f"{minutes // 60}h"
         specs = [("Alarmed metric", metric, namespace, metric, self._stat(trigger))]
         specs += [
-            spec for spec in self.RELATED.get(namespace, ()) if spec[3] != metric
+            spec for spec in self._related.get(namespace, ()) if spec[3] != metric
         ]
 
-        values = self._fetch(specs, minutes)
+        values = self._fetch(specs, minutes, self._evaluated_at(alarm))
         return "\n".join(
             ROW.format(
                 stage=stage,
@@ -141,8 +147,18 @@ class AlarmContext:
             for index, (stage, label, _, name, _) in enumerate(specs)
         )
 
-    def _fetch(self, specs: list[tuple], minutes: int) -> dict:
-        end = datetime.now(timezone.utc)
+    @staticmethod
+    def _evaluated_at(alarm: dict) -> datetime:
+        # Anchor the window to when the alarm evaluated, not to now: by the
+        # time this renders, a window ending now covers different datapoints
+        # than the one that crossed the threshold.
+        stamp = alarm.get("StateChangeTime", "")
+        try:
+            return datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S.%f%z")
+        except ValueError:
+            return datetime.now(timezone.utc)
+
+    def _fetch(self, specs: list[tuple], minutes: int, end: datetime) -> dict:
         start = end - timedelta(minutes=minutes)
         period = max(60, minutes * 60)
         queries = [
@@ -302,9 +318,7 @@ def handler(event: dict, context: object) -> dict:
             continue
 
         try:
-            state_rows = AlarmContext(CONFIG, CLOUDWATCH_CLIENT).rows(
-                alarm.get("Trigger", {})
-            )
+            state_rows = AlarmContext(CONFIG, CLOUDWATCH_CLIENT).rows(alarm)
             message_id = AlertEmail(CONFIG, SES_CLIENT).send(
                 alarm, state_rows, record["Sns"].get("TopicArn", "")
             )
