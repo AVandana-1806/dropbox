@@ -23,7 +23,8 @@ Outcomes per object, all-or-nothing:
 Environment variables:
     BUCKET_NAME            backup bucket (required)
     DELIVERY_STREAM_NAME   Firehose stream for re-ingestion (required)
-    FAILED_PREFIX          default: failed-events/
+    FAILED_PREFIXES        comma-separated prefixes Firehose writes failures
+                           to, e.g. failed-events/,splunk-failed/ (required)
     REPLAYED_PREFIX        default: replayed/
     QUARANTINE_PREFIX      default: quarantine/
     PERMANENT_ERROR_CODES  comma-separated errorCodes that mean the transform
@@ -66,7 +67,7 @@ class ReplayConfig:
     """Runtime configuration read from environment variables."""
 
     bucket: str
-    failed_prefix: str
+    failed_prefixes: tuple[str, ...]
     replayed_prefix: str
     quarantine_prefix: str
     permanent_error_codes: frozenset[str]
@@ -81,7 +82,11 @@ class ReplayConfig:
                                "Lambda.ProcessingFailedStatus")
         return cls(
             bucket=os.environ["BUCKET_NAME"],
-            failed_prefix=os.environ.get("FAILED_PREFIX", "failed-events/"),
+            failed_prefixes=tuple(
+                prefix.strip()
+                for prefix in os.environ["FAILED_PREFIXES"].split(",")
+                if prefix.strip()
+            ),
             replayed_prefix=os.environ.get("REPLAYED_PREFIX", "replayed/"),
             quarantine_prefix=os.environ.get("QUARANTINE_PREFIX", "quarantine/"),
             permanent_error_codes=frozenset(
@@ -109,18 +114,20 @@ class FailedObjectStore:
         )
         stamped = []
         paginator = self._s3.get_paginator("list_objects_v2")
-        # Firehose keys are date-prefixed, so listing order is roughly
-        # chronological; capping the listing keeps a huge backlog from
-        # eating the runtime before any replaying happens.
-        pages = paginator.paginate(
-            Bucket=self._config.bucket,
-            Prefix=self._config.failed_prefix,
-            PaginationConfig={"MaxItems": max(limit * 20, 1000)},
-        )
-        for page in pages:
-            for obj in page.get("Contents", []):
-                if obj["LastModified"] <= cutoff:
-                    stamped.append((obj["LastModified"], obj["Key"]))
+        # Firehose writes transform and Splunk delivery failures under
+        # different prefixes, so every one has to be scanned. Keys are
+        # date-prefixed, so listing order is roughly chronological; capping
+        # each listing keeps a huge backlog from eating the runtime.
+        for prefix in self._config.failed_prefixes:
+            pages = paginator.paginate(
+                Bucket=self._config.bucket,
+                Prefix=prefix,
+                PaginationConfig={"MaxItems": max(limit * 20, 1000)},
+            )
+            for page in pages:
+                for obj in page.get("Contents", []):
+                    if obj["LastModified"] <= cutoff:
+                        stamped.append((obj["LastModified"], obj["Key"]))
         stamped.sort()
         return [key for _, key in stamped[:limit]]
 
