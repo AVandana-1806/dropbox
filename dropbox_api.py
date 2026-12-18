@@ -1,14 +1,18 @@
-  PipelineUnhealthyAlarm:
-    Type: AWS::CloudWatch::CompositeAlarm
-    Properties:
-      AlarmName: !Sub "${AWS::StackName}-PIPELINE-UNHEALTHY"
-      AlarmDescription: Page on this one; the individual alarms below say which part broke
-      AlarmRule: !Sub
-        - "ALARM(${A}) OR ALARM(${B}) OR ALARM(${C}) OR ALARM(${D}) OR ALARM(${E})"
-        - A: !Ref TransformErrorBurstAlarm
-          B: !Ref TransformThrottleAlarm
-          C: !Ref SplunkDeliveryFailureAlarm
-          D: !Ref SilentGapAlarm
-          E: !Ref ReplayNotRunningAlarm
-      ActionsEnabled: true
-      AlarmActions: [!Ref FailureTopic]
+Configuration:
+  Properties:
+    Property:
+      - name: "logPattern"                                   # how each line looks
+        value: "[%d] %p %X{connector.context}%m (%c:%L)%n"   # time, level, connector/task, message, class:line
+  Appenders:
+    Console:                                                 # the only output: stdout -> CloudWatch
+      name: STDOUT
+      PatternLayout:
+        pattern: "${logPattern}"
+  Loggers:
+    Root:                                                    # default for everything
+      level: INFO
+      AppenderRef:
+        - ref: STDOUT
+    Logger:
+      - name: org.reflections                                # a noisy library during plugin scanning
+        level: ERROR
