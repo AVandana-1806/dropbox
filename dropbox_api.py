@@ -15,9 +15,15 @@ else - a transform-rejected record, or a payload already converted to HEC
 lines - is quarantined, because re-ingesting it would fail identically and
 Firehose would write it straight back to the failure prefix.
 
+Each re-ingested envelope carries a replayAttempts count. Firehose writes a
+repeat failure as a new object with no link to the old one, so the count
+inside the record is the only way to stop a record cycling S3 -> Firehose ->
+S3 on every run. The transform ignores the key and never sends it to Splunk.
+
 Outcomes per object, all-or-nothing:
     replayed/    every record was replayable; put back and moved here
-    quarantine/  at least one record was not; object moved here untouched
+    quarantine/  a record was permanent, not an envelope, or already replayed
+                 MAX_REPLAY_ATTEMPTS times; object moved here untouched
     (stays put)  a transient failure; retried on the next scheduled run
 
 Environment variables:
@@ -32,6 +38,7 @@ Environment variables:
                            (default: Lambda.ProcessingFailedStatus)
     MAX_OBJECTS_PER_RUN    default: 200
     MIN_AGE_MINUTES        default: 15 (leave room for Firehose's own retries)
+    MAX_REPLAY_ATTEMPTS    default: 2 (then quarantined for a human to check)
 """
 
 import base64
@@ -57,6 +64,7 @@ def _configure_logging() -> None:
 _configure_logging()
 
 GZIP_MAGIC = b"\x1f\x8b"
+REPLAY_ATTEMPT_KEY = "replayAttempts"
 FIREHOSE_BATCH_RECORDS = 500
 FIREHOSE_BATCH_BYTES = 3_500_000
 TIME_GUARD_MS = 30_000
@@ -74,6 +82,7 @@ class ReplayConfig:
     delivery_stream: str
     max_objects: int
     min_age_minutes: int
+    max_replay_attempts: int
 
     @classmethod
     def from_env(cls) -> "ReplayConfig":
@@ -95,6 +104,9 @@ class ReplayConfig:
             delivery_stream=os.environ["DELIVERY_STREAM_NAME"],
             max_objects=int(os.environ.get("MAX_OBJECTS_PER_RUN", "200")),
             min_age_minutes=int(os.environ.get("MIN_AGE_MINUTES", "15")),
+            max_replay_attempts=int(
+                os.environ.get("MAX_REPLAY_ATTEMPTS", "2")
+            ),
         )
 
 
@@ -202,41 +214,54 @@ class ObjectReplayer:
 
     def replay(self, key: str) -> str:
         """Replay one object; return 'replayed' or 'quarantined'."""
-        records = self._store.read_manifest(key)
-        blocker = next(
-            (
-                (code, payload)
-                for code, payload in records
-                if not self._replayable(code, payload)
-            ),
-            None,
-        )
-        # Decide before sending anything: a partial send followed by a move to
-        # quarantine would double-deliver those records when a human retries
-        # the object by hand.
-        if blocker is not None:
-            code, payload = blocker
-            logger.error(
-                "quarantining %s: errorCode %r, payload is %s",
-                key,
-                code or "none",
-                "a CloudWatch envelope" if payload[:2] == GZIP_MAGIC
-                else "not a CloudWatch envelope",
-            )
-            self._store.move(key, self._config.quarantine_prefix)
-            return "quarantined"
+        envelopes = []
+        for code, payload in self._store.read_manifest(key):
+            envelope = self._envelope(payload)
+            reason = self._blocker(code, envelope)
+            # Decide before sending anything: a partial send followed by a
+            # move to quarantine would double-deliver those records when a
+            # human retries the object by hand.
+            if reason:
+                logger.error("quarantining %s: %s", key, reason)
+                self._store.move(key, self._config.quarantine_prefix)
+                return "quarantined"
+            envelopes.append(envelope)
 
-        self._reingester.send([payload for _, payload in records])
+        self._reingester.send([self._repack(envelope) for envelope in envelopes])
         self._store.move(key, self._config.replayed_prefix)
         return "replayed"
 
-    def _replayable(self, code: str, payload: bytes) -> bool:
+    def _blocker(self, code: str, envelope: dict | None) -> str:
         if code in self._config.permanent_error_codes:
-            return False
+            return f"errorCode {code} is permanent"
         # Only a gzipped CloudWatch envelope survives the transform. Anything
         # else comes straight back to the failure prefix on the next pass.
-        return payload[:2] == GZIP_MAGIC
+        if envelope is None:
+            return f"errorCode {code or 'none'}, payload is not a CloudWatch envelope"
+        attempts = int(envelope.get(REPLAY_ATTEMPT_KEY, 0))
+        if attempts >= self._config.max_replay_attempts:
+            return f"already replayed {attempts} time(s) and failed again"
+        return ""
 
+    @staticmethod
+    def _envelope(payload: bytes) -> dict | None:
+        if payload[:2] != GZIP_MAGIC:
+            return None
+        try:
+            envelope = json.loads(gzip.decompress(payload))
+        except (EOFError, OSError, ValueError):
+            return None
+        return envelope if isinstance(envelope, dict) else None
+
+    @staticmethod
+    def _repack(envelope: dict) -> bytes:
+        marked = {
+            **envelope,
+            REPLAY_ATTEMPT_KEY: int(envelope.get(REPLAY_ATTEMPT_KEY, 0)) + 1,
+        }
+        # Compact separators keep the re-serialised envelope no larger than
+        # the original, so it stays under Firehose's per-record limit.
+        return gzip.compress(json.dumps(marked, separators=(",", ":")).encode())
 
 CONFIG = ReplayConfig.from_env()
 SESSION = boto3.Session()
